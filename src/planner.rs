@@ -217,6 +217,11 @@ pub fn normalize_goal_with_apps(goal: &str, taskbar_names: &[String]) -> String 
         ("abra de tarefas", "barra de tarefas"),
         ("anti gravity", "Antigravity"),
         ("anti-gravity", "Antigravity"),
+        ("entigravity", "Antigravity"),
+        ("entigravat", "Antigravity"),
+        ("equipédia", "Wikipedia"),
+        ("equipedia", "Wikipedia"),
+        ("vsco de", "VS Code"),
         ("gúgol", "Google"),
         ("gugol", "Google"),
     ];
@@ -224,7 +229,13 @@ pub fn normalize_goal_with_apps(goal: &str, taskbar_names: &[String]) -> String 
         out = replace_case_insensitive(&out, bad, good);
     }
 
-    let app_names = extract_short_app_names(taskbar_names);
+    // Priority: live taskbar/window apps first, then single-word curated + Start Menu apps.
+    let mut app_names = extract_short_app_names(taskbar_names);
+    for term in crate::voice::hotword_library(&[]) {
+        if !term.contains(' ') && !app_names.iter().any(|n| n.eq_ignore_ascii_case(&term)) {
+            app_names.push(term);
+        }
+    }
     if app_names.is_empty() {
         return out;
     }
@@ -243,28 +254,50 @@ pub fn normalize_goal_with_apps(goal: &str, taskbar_names: &[String]) -> String 
         let mut replacement: Option<&str> = None;
 
         let allow_fuzzy = raw_words.len() == 1 || has_app_context(&raw_words[..wi]);
-        if t_chars >= 4 && !is_command_verb(&t_low) && allow_fuzzy {
+        let protected_common = matches!(
+            t_low.as_str(),
+            "brilho" | "barra" | "lateral" | "tela" | "arquivo" | "nova" | "novo" | "aba" | "texto" | "página" | "pagina"
+        );
+        if t_chars >= 4 && !is_command_verb(&t_low) && !protected_common && allow_fuzzy {
             let exact = app_names.iter().any(|a| a.to_lowercase() == t_low);
             if !exact {
                 let first_w = fold_ascii_first(&t_low);
-                let mut best_dist = usize::MAX;
+                let t_ph = phonetic_pt_en(&t_low);
+                let t_ph_first = t_ph.chars().next().unwrap_or('\0');
+                let mut best_score: f32 = 0.0;
                 for app in &app_names {
                     if app.contains(' ') {
                         continue;
                     }
                     let a_low = app.to_lowercase();
                     let a_chars = a_low.chars().count();
-                    if a_chars < 4 || fold_ascii_first(&a_low) != first_w {
+                    if a_chars < 4 {
                         continue;
                     }
                     let max_len = t_chars.max(a_chars);
                     let dist = levenshtein(&t_low, &a_low);
+                    let same_first = fold_ascii_first(&a_low) == first_w;
                     let same_skeleton = consonant_skeleton(&t_low) == consonant_skeleton(&a_low);
-                    let close = (dist <= 2 && dist * 2 <= max_len)
-                        || (same_skeleton && dist <= 3 && dist * 2 <= max_len);
-                    if close && dist < best_dist {
-                        best_dist = dist;
-                        replacement = Some(app.as_str());
+                    let lev_close = same_first
+                        && ((dist <= 2 && dist * 2 <= max_len)
+                            || (same_skeleton && dist <= 3 && dist * 2 <= max_len));
+
+                    let a_ph = phonetic_pt_en(&a_low);
+                    let same_ph_first = a_ph.chars().next().unwrap_or('\0') == t_ph_first;
+                    let ph_sim = if t_ph.len() >= 3 && a_ph.len() >= 3 {
+                        phonetic_ngram_cosine(&t_ph, &a_ph)
+                    } else {
+                        0.0
+                    };
+                    let ph_close = (same_ph_first && ph_sim >= 0.72) || ph_sim >= 0.78;
+
+                    if lev_close || ph_close {
+                        let lev_score = 1.0 - (dist as f32 / max_len as f32);
+                        let score = ph_sim.max(lev_score) + if lev_close { 0.05 } else { 0.0 };
+                        if score > best_score {
+                            best_score = score;
+                            replacement = Some(app.as_str());
+                        }
                     }
                 }
             }
@@ -309,6 +342,12 @@ fn has_app_context(prev_words: &[&str]) -> bool {
                 | "fecha"
                 | "clique"
                 | "clica"
+                | "pesquise"
+                | "pesquisa"
+                | "busque"
+                | "busca"
+                | "acesse"
+                | "acessa"
                 | "mostre"
                 | "mostra"
                 | "minimize"
@@ -415,6 +454,97 @@ fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> Stri
         i += 1;
     }
     out
+}
+
+fn phonetic_pt_en(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch.to_ascii_lowercase() {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 's',
+            'a'..='z' | '0'..='9' => ch.to_ascii_lowercase(),
+            _ => continue,
+        };
+        out.push(mapped);
+    }
+    for (a, b) in [
+        ("ph", "f"),
+        ("wh", "v"),
+        ("th", "t"),
+        ("sh", "x"),
+        ("ch", "x"),
+        ("qu", "k"),
+        ("ck", "k"),
+        ("gh", "g"),
+        ("gu", "g"),
+        ("ci", "si"),
+        ("ce", "se"),
+        ("tz", "ts"),
+        ("zz", "s"),
+        ("ss", "s"),
+        ("cc", "k"),
+        ("w", "v"),
+        ("y", "i"),
+        ("z", "s"),
+        ("j", "g"),
+        ("h", ""),
+        ("c", "k"),
+    ] {
+        out = out.replace(a, b);
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev: Option<char> = None;
+    for ch in out.chars() {
+        let v = match ch {
+            'e' => 'i',
+            'o' => 'u',
+            _ => ch,
+        };
+        if prev != Some(v) {
+            collapsed.push(v);
+            prev = Some(v);
+        }
+    }
+    collapsed
+}
+
+fn char_ngrams_counts(s: &str) -> std::collections::HashMap<String, usize> {
+    let padded = format!("^{s}$");
+    let chars: Vec<char> = padded.chars().collect();
+    let mut map = std::collections::HashMap::new();
+    for n in [2usize, 3usize] {
+        if chars.len() >= n {
+            for win in chars.windows(n) {
+                let g: String = win.iter().collect();
+                *map.entry(g).or_insert(0) += 1;
+            }
+        }
+    }
+    map
+}
+
+fn phonetic_ngram_cosine(a: &str, b: &str) -> f32 {
+    let ga = char_ngrams_counts(a);
+    let gb = char_ngrams_counts(b);
+    if ga.is_empty() || gb.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0usize;
+    for (k, va) in &ga {
+        if let Some(vb) = gb.get(k) {
+            dot += va * vb;
+        }
+    }
+    if dot == 0 {
+        return 0.0;
+    }
+    let na = (ga.values().map(|v| v * v).sum::<usize>() as f32).sqrt();
+    let nb = (gb.values().map(|v| v * v).sum::<usize>() as f32).sqrt();
+    dot as f32 / (na * nb)
 }
 
 fn consonant_skeleton(s: &str) -> String {
@@ -524,6 +654,22 @@ mod tests {
         assert_eq!(
             normalize_goal_with_apps("pesquisa wikipedia", &apps),
             "pesquisa wikipedia"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("Pesquise o Equipédia no Google", &apps),
+            "Pesquise o Wikipedia no Google"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("Abra o Brevo", &apps),
+            "Abra o Brave"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("Abra o EntiGravity e crie uma nova aba", &apps),
+            "Abra o Antigravity e crie uma nova aba"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("aumente o brilho da tela", &apps),
+            "aumente o brilho da tela"
         );
     }
 }

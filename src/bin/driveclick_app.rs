@@ -30,7 +30,7 @@ use driveclick::jev::JevClient;
 use driveclick::loop_runner::{run_goal_with_events, RunOptions, RunnerEvent};
 use driveclick::observe::uia;
 use driveclick::overlay::OverlayHandle;
-use driveclick::planner::{is_abort_command, split_into_steps};
+use driveclick::planner::{is_abort_command, normalize_goal_with_apps, split_into_steps};
 use driveclick::safety::SafetyGuard;
 use driveclick::think::ThinkClient;
 use driveclick::voice::{ContinuousListener, VoiceWorker};
@@ -314,7 +314,8 @@ impl DriveClickApp {
 
                     match res {
                         Ok((text, _ms)) => {
-                            let clean = text.trim();
+                            let clean = normalize_goal_with_apps(text.trim(), &hints);
+                            let clean = clean.trim();
                             if clean.is_empty() {
                                 if let Ok(mut s) = st.lock() {
                                     if !s.acting {

@@ -3,7 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,136 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SILENCE_RMS_GATE: f32 = 0.005;
 const HOTWORDS_MAX_CHARS: usize = 600;
 const DEFAULT_WHISPER_HOTWORDS: &str = "DriveClick, Hybrid, Brave, Chrome, Edge, Firefox, Antigravity, VS Code, Visual Studio Code, Explorador de Arquivos, Bloco de Notas, Notepad, Configurações, Settings, Terminal, PowerShell, WhatsApp, GitHub, YouTube, Wikipedia, Google, Excel, Word, Spotify, Discord, Ctrl, Alt, Tab, Enter";
+const CURATED_HOTWORDS: &[&str] = &[
+    "Brave", "Chrome", "Edge", "Firefox", "Antigravity", "VS Code", "Visual Studio Code",
+    "Cursor", "Claude", "ChatGPT", "Gemini", "GitHub", "GitLab", "Docker", "WhatsApp",
+    "Telegram", "Discord", "Slack", "Teams", "Spotify", "YouTube", "Wikipedia", "Google",
+    "Gmail", "Outlook", "Notion", "Obsidian", "Figma", "Canva", "Excel", "Word",
+    "PowerPoint", "OneDrive", "DriveClick", "Hybrid", "PowerShell", "Terminal",
+    "Bloco de Notas", "Notepad", "Explorador de Arquivos", "Configurações", "Settings",
+    "Steam", "VLC", "Tailscale", "QGIS", "AutoCAD", "Revit", "Blender",
+];
+static INSTALLED_APPS_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 static CHUNK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Builds a deduplicated, length-capped hotwords prompt combining default desktop/app
-/// vocabulary, optional `DRIVECLICK_VOICE_HOTWORDS` env overrides, and dynamic window hints.
+/// Scans Windows Start Menu `*.lnk` shortcuts once per process (depth <= 4, max 160 names)
+/// to populate an automatic local hotword library of installed desktop apps.
+pub fn discover_installed_app_names() -> Vec<String> {
+    INSTALLED_APPS_CACHE
+        .get_or_init(|| {
+            let mut roots = Vec::new();
+            if let Ok(pd) = std::env::var("ProgramData") {
+                roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+            }
+            if let Ok(ad) = std::env::var("APPDATA") {
+                roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+            }
+            let noise = [
+                "uninstall",
+                "desinstalar",
+                "readme",
+                "help",
+                "ajuda",
+                "manual",
+                "website",
+                "license",
+                "changelog",
+            ];
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+
+            fn walk_dir(
+                dir: &Path,
+                depth: usize,
+                noise: &[&str],
+                seen: &mut std::collections::HashSet<String>,
+                out: &mut Vec<String>,
+            ) {
+                if depth > 4 || out.len() >= 160 {
+                    return;
+                }
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    if out.len() >= 160 {
+                        break;
+                    }
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk_dir(&path, depth + 1, noise, seen, out);
+                    } else if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("lnk"))
+                        .unwrap_or(false)
+                    {
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let name = stem.trim();
+                        let len = name.chars().count();
+                        if !(2..=36).contains(&len) {
+                            continue;
+                        }
+                        let low = name.to_lowercase();
+                        if noise.iter().any(|n| low.contains(n)) {
+                            continue;
+                        }
+                        if seen.insert(low) {
+                            out.push(name.to_string());
+                        }
+                    }
+                }
+            }
+
+            for root in roots {
+                if root.is_dir() {
+                    walk_dir(&root, 0, &noise, &mut seen, &mut out);
+                }
+            }
+            out.sort_by_key(|a| a.to_lowercase());
+            out
+        })
+        .clone()
+}
+
+/// Returns the deduplicated hotword library combining live window hints,
+/// `DRIVECLICK_VOICE_HOTWORDS`, curated desktop/app terms, and installed Start Menu apps.
+pub fn hotword_library(extra_terms: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() < 2 {
+            return;
+        }
+        let low = trimmed.to_lowercase();
+        if seen.insert(low) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    for term in extra_terms {
+        push(term);
+    }
+    if let Ok(env_terms) = std::env::var("DRIVECLICK_VOICE_HOTWORDS") {
+        for term in env_terms.split(',') {
+            push(term);
+        }
+    }
+    for &term in CURATED_HOTWORDS {
+        push(term);
+    }
+    for term in discover_installed_app_names() {
+        push(&term);
+    }
+    out
+}
+
+/// Builds a deduplicated, length-capped hotwords prompt prioritizing live window hints,
+/// default desktop/app vocabulary, and optional `DRIVECLICK_VOICE_HOTWORDS` env overrides.
 pub fn build_whisper_hotwords_prompt(extra_terms: &[String]) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
@@ -47,6 +173,9 @@ pub fn build_whisper_hotwords_prompt(extra_terms: &[String]) -> String {
         out.push(trimmed.to_string());
     };
 
+    for term in extra_terms {
+        push(term);
+    }
     for term in DEFAULT_WHISPER_HOTWORDS.split(',') {
         push(term);
     }
@@ -54,9 +183,6 @@ pub fn build_whisper_hotwords_prompt(extra_terms: &[String]) -> String {
         for term in env_terms.split(',') {
             push(term);
         }
-    }
-    for term in extra_terms {
-        push(term);
     }
     out.join(", ")
 }
@@ -138,8 +264,11 @@ impl VoiceWorker {
         let model_path = resolve_model_path(model_name)
             .with_context(|| format!("Modelo GGML não encontrado para '{model_name}' em runtime\\models"))?;
 
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
+        // Default to 4 threads (faster on hybrid P+E CPUs like i7-12700H than 8 threads).
+        let threads = std::env::var("DRIVECLICK_WHISPER_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(2, 8))
             .unwrap_or(4);
 
         let mut child = Command::new(&server_exe)
@@ -771,8 +900,8 @@ pub fn write_pcm16_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::{
-        build_whisper_hotwords_prompt, clean_whisper_transcript, parse_host_port, wav_rms,
-        write_pcm16_wav, HOTWORDS_MAX_CHARS,
+        build_whisper_hotwords_prompt, clean_whisper_transcript, hotword_library, parse_host_port,
+        wav_rms, write_pcm16_wav, HOTWORDS_MAX_CHARS,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -834,7 +963,7 @@ mod tests {
             "Notion".to_string(),
         ];
         let prompt = build_whisper_hotwords_prompt(&extras);
-        assert!(prompt.contains("Brave"));
+        assert!(prompt.to_lowercase().contains("brave"));
         assert!(prompt.contains("Figma"));
         assert!(prompt.contains("Notion"));
         assert_eq!(prompt.to_lowercase().matches("brave").count(), 1);
@@ -844,5 +973,18 @@ mod tests {
         let long_extras: Vec<String> = (0..100).map(|i| format!("CustomApp{i:03}")).collect();
         let capped = build_whisper_hotwords_prompt(&long_extras);
         assert!(capped.chars().count() <= HOTWORDS_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_hotword_library_includes_curated_and_extra_dedup() {
+        let extras = vec!["brave".to_string(), "MinhaAppUnica".to_string()];
+        let lib = hotword_library(&extras);
+        assert!(lib.iter().any(|t| t == "MinhaAppUnica"));
+        assert!(lib.iter().any(|t| t.eq_ignore_ascii_case("Wikipedia")));
+        assert!(lib.iter().any(|t| t.eq_ignore_ascii_case("Antigravity")));
+        assert_eq!(
+            lib.iter().filter(|t| t.eq_ignore_ascii_case("brave")).count(),
+            1
+        );
     }
 }
