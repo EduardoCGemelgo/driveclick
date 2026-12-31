@@ -176,7 +176,8 @@ impl DriveClickApp {
         let qwen_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let whisper_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
-        // Probe System 2 (Qwen) connectivity in background; auto-start local llama-server on 11435 if absent.
+        // Probe System 1 + System 2 connectivity in background; auto-start local Hybrid-4B (11437)
+        // or legacy llama-server (11435) if offline, and tear it down cleanly on Drop.
         {
             let st = Arc::clone(&state);
             let cfg_q = cfg.clone();
@@ -193,42 +194,78 @@ impl DriveClickApp {
                     ctx.request_repaint();
                     return;
                 }
-                if !cfg_q.llm_url.contains("127.0.0.1:11435") {
-                    return;
-                }
-                let Some((llama_exe, model_path)) = find_local_qwen_runtime() else {
+
+                let is_hybrid_local = cfg_q.llm_url.contains("127.0.0.1:11437")
+                    || cfg_q.api_url.contains("127.0.0.1:11437");
+                let is_llama_local = cfg_q.llm_url.contains("127.0.0.1:11435");
+
+                let spawned = if is_hybrid_local {
+                    let Some((py_exe, script_path, model_dir)) = find_local_hybrid_runtime() else {
+                        return;
+                    };
+                    if let Ok(mut s) = st.lock() {
+                        if !s.acting {
+                            s.status = "Carregando Hybrid...".to_string();
+                        }
+                    }
+                    ctx.request_repaint();
+                    Command::new(&py_exe)
+                        .arg(&script_path)
+                        .args(["--model-dir"])
+                        .arg(&model_dir)
+                        .args(["--host", "127.0.0.1", "--port", "11437", "--load-in-4bit"])
+                        .env("HF_HUB_OFFLINE", "1")
+                        .env("TRANSFORMERS_OFFLINE", "1")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(0x0800_0000)
+                        .spawn()
+                } else if is_llama_local {
+                    let Some((llama_exe, model_path)) = find_local_qwen_runtime() else {
+                        return;
+                    };
+                    Command::new(&llama_exe)
+                        .arg("-m")
+                        .arg(&model_path)
+                        .args([
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "11435",
+                            "-ngl",
+                            "99",
+                            "-c",
+                            "4096",
+                            "--alias",
+                            "qwen2.5:3b",
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(0x0800_0000)
+                        .spawn()
+                } else {
                     return;
                 };
-                let spawned = Command::new(&llama_exe)
-                    .arg("-m")
-                    .arg(&model_path)
-                    .args([
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        "11435",
-                        "-ngl",
-                        "99",
-                        "-c",
-                        "4096",
-                        "--alias",
-                        "qwen2.5:3b",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .spawn();
+
                 let Ok(child) = spawned else {
+                    if let Ok(mut s) = st.lock() {
+                        s.error = Some("Falha ao iniciar servidor local (Hybrid/Qwen)".to_string());
+                    }
+                    ctx.request_repaint();
                     return;
                 };
                 if let Ok(mut guard) = child_slot.lock() {
                     *guard = Some(child);
                 }
-                for _ in 0..50 {
+                let max_polls = if is_hybrid_local { 120 } else { 50 };
+                for _ in 0..max_polls {
                     thread::sleep(Duration::from_millis(500));
                     if client.is_reachable() {
                         if let Ok(mut s) = st.lock() {
                             s.qwen_online = true;
+                            if !s.acting && s.status == "Carregando Hybrid..." {
+                                s.status = "Pronto".to_string();
+                            }
                         }
                         ctx.request_repaint();
                         return;
@@ -239,6 +276,10 @@ impl DriveClickApp {
                         .and_then(|mut g| g.as_mut()?.try_wait().ok().flatten())
                         .is_some();
                     if exited {
+                        if let Ok(mut s) = st.lock() {
+                            s.error = Some("Servidor Hybrid/Qwen encerrou inesperadamente".to_string());
+                        }
+                        ctx.request_repaint();
                         return;
                     }
                 }
@@ -586,6 +627,26 @@ impl DriveClickApp {
             }
         }
     }
+}
+
+fn find_local_hybrid_runtime() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = find_project_root(&exe) {
+            roots.push(root);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        if let Some((model_dir, _label)) = driveclick::config::detect_local_hybrid_model(&root) {
+            let py = root.join(".venv-server").join("Scripts").join("python.exe");
+            let script = root.join("server").join("serve_hybrid.py");
+            return Some((py, script, model_dir));
+        }
+    }
+    None
 }
 
 fn find_local_qwen_runtime() -> Option<(PathBuf, PathBuf)> {
