@@ -569,7 +569,8 @@ fn cmd_doctor(cfg: &Config) -> Result<()> {
                 .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
                 .collect();
             write_pcm16_wav(&tmp_wav, &tone, 16_000)?;
-            match worker.transcribe_wav(&tmp_wav) {
+            let hints = uia::active_hint_terms();
+            match worker.transcribe_wav_with_prompt(&tmp_wav, &hints) {
                 Ok((text, ms)) => println!(
                     "[OK] Whisper model={} backend={} | teste tom 0.3s={}ms | texto={:?}",
                     worker.model, worker.device, ms, text
@@ -655,7 +656,8 @@ fn cmd_voice(cfg: &Config, dry_run: bool, visual: bool, max_steps: usize) -> Res
             continue;
         }
 
-        let (text, ms) = worker.transcribe_wav(&wav_path)?;
+        let hints = uia::active_hint_terms();
+        let (text, ms) = worker.transcribe_wav_with_prompt(&wav_path, &hints)?;
         println!("[VOZ {}ms] {:?}", ms, text);
         if text.trim().is_empty() {
             overlay.clear();

@@ -18,7 +18,48 @@ use crate::config::find_project_root;
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SILENCE_RMS_GATE: f32 = 0.005;
+const HOTWORDS_MAX_CHARS: usize = 600;
+const DEFAULT_WHISPER_HOTWORDS: &str = "DriveClick, Hybrid, Brave, Chrome, Edge, Firefox, Antigravity, VS Code, Visual Studio Code, Explorador de Arquivos, Bloco de Notas, Notepad, Configurações, Settings, Terminal, PowerShell, WhatsApp, GitHub, YouTube, Wikipedia, Google, Excel, Word, Spotify, Discord, Ctrl, Alt, Tab, Enter";
 static CHUNK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Builds a deduplicated, length-capped hotwords prompt combining default desktop/app
+/// vocabulary, optional `DRIVECLICK_VOICE_HOTWORDS` env overrides, and dynamic window hints.
+pub fn build_whisper_hotwords_prompt(extra_terms: &[String]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut total_len = 0usize;
+
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let low = trimmed.to_lowercase();
+        if !seen.insert(low) {
+            return;
+        }
+        let sep_len = if out.is_empty() { 0 } else { 2 };
+        let add_len = sep_len + trimmed.chars().count();
+        if total_len + add_len > HOTWORDS_MAX_CHARS {
+            return;
+        }
+        total_len += add_len;
+        out.push(trimmed.to_string());
+    };
+
+    for term in DEFAULT_WHISPER_HOTWORDS.split(',') {
+        push(term);
+    }
+    if let Ok(env_terms) = std::env::var("DRIVECLICK_VOICE_HOTWORDS") {
+        for term in env_terms.split(',') {
+            push(term);
+        }
+    }
+    for term in extra_terms {
+        push(term);
+    }
+    out.join(", ")
+}
 
 #[derive(Debug, Deserialize)]
 struct WhisperJsonReply {
@@ -167,23 +208,38 @@ impl VoiceWorker {
     }
 
     pub fn transcribe_wav(&mut self, wav_path: &Path) -> Result<(String, u64)> {
+        self.transcribe_wav_with_prompt(wav_path, &[])
+    }
+
+    pub fn transcribe_wav_with_prompt(
+        &mut self,
+        wav_path: &Path,
+        extra_terms: &[String],
+    ) -> Result<(String, u64)> {
         let t0 = Instant::now();
         let rms = wav_rms(wav_path)?;
         if rms < SILENCE_RMS_GATE {
             return Ok((String::new(), t0.elapsed().as_millis() as u64));
         }
 
+        let prompt = build_whisper_hotwords_prompt(extra_terms);
         let form = multipart::Form::new()
             .file("file", wav_path)
             .with_context(|| format!("Falha ao ler WAV {}", wav_path.display()))?
             .text("language", self.lang.clone())
+            .text("prompt", prompt)
             .text("response_format", "json")
             .text("temperature", "0.0");
 
-        let resp = self
-            .http
-            .post(&self.url)
-            .multipart(form)
+        let mut req = self.http.post(&self.url).multipart(form);
+        if let Ok(api_key) = std::env::var("DRIVECLICK_WHISPER_API_KEY") {
+            let trimmed = api_key.trim();
+            if !trimmed.is_empty() {
+                req = req.bearer_auth(trimmed);
+            }
+        }
+
+        let resp = req
             .send()
             .context("Falha ao enviar áudio para whisper-server")?;
 
@@ -714,7 +770,10 @@ pub fn write_pcm16_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_whisper_transcript, parse_host_port, wav_rms, write_pcm16_wav};
+    use super::{
+        build_whisper_hotwords_prompt, clean_whisper_transcript, parse_host_port, wav_rms,
+        write_pcm16_wav, HOTWORDS_MAX_CHARS,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -762,5 +821,28 @@ mod tests {
             parse_host_port("https://api.exemplo.com/inference").unwrap(),
             ("api.exemplo.com".to_string(), 443)
         );
+    }
+
+    #[test]
+    fn test_build_whisper_hotwords_prompt_dedup_and_cap() {
+        let extras = vec![
+            "brave".to_string(),
+            "ANTIGRAVITY".to_string(),
+            "Figma".to_string(),
+            "  ".to_string(),
+            "figma".to_string(),
+            "Notion".to_string(),
+        ];
+        let prompt = build_whisper_hotwords_prompt(&extras);
+        assert!(prompt.contains("Brave"));
+        assert!(prompt.contains("Figma"));
+        assert!(prompt.contains("Notion"));
+        assert_eq!(prompt.to_lowercase().matches("brave").count(), 1);
+        assert_eq!(prompt.to_lowercase().matches("figma").count(), 1);
+        assert!(prompt.chars().count() <= HOTWORDS_MAX_CHARS);
+
+        let long_extras: Vec<String> = (0..100).map(|i| format!("CustomApp{i:03}")).collect();
+        let capped = build_whisper_hotwords_prompt(&long_extras);
+        assert!(capped.chars().count() <= HOTWORDS_MAX_CHARS);
     }
 }

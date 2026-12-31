@@ -290,6 +290,84 @@ fn find_target_foreground_window() -> HWND {
     initial
 }
 
+/// Fast Win32-only hint collector (<1 ms, zero UIA/COM) returning active process names
+/// and short window title segments to bias Whisper / Qwen3-ASR hotwords.
+pub fn active_hint_terms() -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let push_term = |raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if out.len() >= 16 {
+            return;
+        }
+        let cleaned = normalize_whitespace(raw)
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-' && c != '_')
+            .to_string();
+        let len = cleaned.chars().count();
+        if !(2..=36).contains(&len) {
+            return;
+        }
+        let low = cleaned.to_lowercase();
+        if matches!(
+            low.as_str(),
+            "driveclick"
+                | "driveclick_app"
+                | "driveclick-hud"
+                | "explorer"
+                | "applicationframehost"
+                | "textinputhost"
+                | "program manager"
+                | "searchhost"
+                | "startmenuexperiencehost"
+                | "shellexperiencehost"
+        ) {
+            return;
+        }
+        if seen.insert(low) {
+            out.push(cleaned);
+        }
+    };
+
+    let mut cur = unsafe { GetForegroundWindow() };
+    let mut scanned = 0usize;
+    let mut added_active_title = false;
+    while !cur.0.is_null() && scanned < 20 && terms.len() < 16 {
+        scanned += 1;
+        if unsafe { IsWindowVisible(cur) }.as_bool() {
+            let title = read_window_title(cur);
+            if !title.is_empty() && !is_own_window_title(&title) && title != "Program Manager" {
+                let mut rect = RECT::default();
+                let large_enough = unsafe { GetWindowRect(cur, &mut rect) }.is_ok()
+                    && (rect.right - rect.left) > 100
+                    && (rect.bottom - rect.top) > 100;
+                if large_enough {
+                    let proc_name = read_process_name(cur);
+                    if let Some(stem) = proc_name.strip_suffix(".exe").or_else(|| proc_name.strip_suffix(".EXE")) {
+                        push_term(stem, &mut terms, &mut seen);
+                    } else if !proc_name.is_empty() {
+                        push_term(&proc_name, &mut terms, &mut seen);
+                    }
+                    if !added_active_title {
+                        for seg in title.split(&['-', '—', '–', '|'][..]) {
+                            let s = seg.trim();
+                            if s.chars().count() >= 2 && s.chars().count() <= 32 {
+                                push_term(s, &mut terms, &mut seen);
+                            }
+                        }
+                        added_active_title = true;
+                    }
+                }
+            }
+        }
+        cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+    }
+
+    terms
+}
+
 fn is_own_window_title(title: &str) -> bool {
     matches!(title, "DriveClick" | "driveclick-hud")
 }

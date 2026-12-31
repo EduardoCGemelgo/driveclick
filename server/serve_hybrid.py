@@ -6,6 +6,7 @@ Expõe no mesmo processo (mesmo backbone em VRAM):
   - POST /v1/decide            -> saída tipada direta (0 tokens gerados)
   - POST /v1/systemone         -> 100% compatível com JevClient do DriveClick Rust
   - POST /v1/chat/completions  -> OpenAI-compatível para Sistema 2 (reusa backbone)
+  - POST /inference            -> ASR opcional (Qwen3-ASR Apache 2.0) compatível com VoiceWorker
 
 Pode rodar localmente (PC com GPU) ou hospedado em servidor com `--api-key`.
 """
@@ -13,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -190,6 +192,36 @@ def _build_app(args: argparse.Namespace) -> Any:
     model.eval()
     input_device = next(model.backbone.parameters()).device
 
+    asr_model_name = (args.asr_model or "").strip()
+    asr_backend: str | None = None
+    asr_engine: Any = None
+    if asr_model_name:
+        asr_device = (args.asr_device or "").strip() or str(input_device)
+        asr_dtype = torch.bfloat16 if (torch.cuda.is_available() and "cuda" in asr_device) else torch.float32
+        print(f"[SERVER] Carregando ASR opcional: {asr_model_name} (device={asr_device})")
+        try:
+            from qwen_asr import Qwen3ASRModel  # type: ignore[import-not-found]
+
+            asr_engine = Qwen3ASRModel.from_pretrained(
+                asr_model_name,
+                dtype=asr_dtype,
+                device_map=asr_device,
+            )
+            asr_backend = "qwen_asr"
+        except Exception as exc:
+            print(f"[SERVER] qwen_asr indisponível ({exc}); usando fallback transformers.pipeline")
+            from transformers import pipeline as hf_pipeline
+
+            pipe_device = 0 if (torch.cuda.is_available() and "cuda" in asr_device) else -1
+            asr_engine = hf_pipeline(
+                "automatic-speech-recognition",
+                model=asr_model_name,
+                dtype=asr_dtype,
+                device=pipe_device,
+            )
+            asr_backend = "transformers_pipeline"
+        print(f"[SERVER] ASR pronto (backend={asr_backend})")
+
     def check_auth(authorization: str | None) -> None:
         if not api_key:
             return
@@ -243,6 +275,8 @@ def _build_app(args: argparse.Namespace) -> Any:
             "device": str(input_device),
             "temperatures": model.temperatures,
             "auth_required": bool(api_key),
+            "asr_model": asr_model_name or None,
+            "asr_backend": asr_backend,
         }
 
     @app.get("/v1/models")
@@ -335,6 +369,64 @@ def _build_app(args: argparse.Namespace) -> Any:
             },
         }
 
+    @app.post("/inference")
+    async def asr_inference(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        check_auth(authorization)
+        if asr_engine is None or not asr_model_name:
+            raise HTTPException(
+                status_code=503,
+                detail="ASR desativado neste servidor. Reinicie com --asr-model Qwen/Qwen3-ASR-0.6B.",
+            )
+        t0 = time.perf_counter()
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Campo multipart 'file' obrigatório.")
+        lang_raw = str(form.get("language") or "").strip().lower()
+        lang_arg = None if (not lang_raw or lang_raw == "auto") else lang_raw
+        prompt_raw = str(form.get("prompt") or "").strip()
+
+        raw_bytes = await upload.read()
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = tmp.name
+
+            if asr_backend == "qwen_asr":
+                kwargs: dict[str, Any] = {"audio": tmp_path, "language": lang_arg}
+                if prompt_raw:
+                    kwargs["context"] = prompt_raw
+                try:
+                    results = asr_engine.transcribe(**kwargs)
+                except TypeError:
+                    kwargs.pop("context", None)
+                    results = asr_engine.transcribe(**kwargs)
+                if isinstance(results, list) and results:
+                    first = results[0]
+                    text = str(getattr(first, "text", first.get("text", "") if isinstance(first, dict) else first)).strip()
+                else:
+                    text = str(getattr(results, "text", results)).strip()
+            else:
+                gen_kwargs: dict[str, Any] = {}
+                if lang_arg:
+                    gen_kwargs["language"] = lang_arg
+                out = asr_engine(tmp_path, generate_kwargs=gen_kwargs) if gen_kwargs else asr_engine(tmp_path)
+                text = str(out.get("text", "") if isinstance(out, dict) else out).strip()
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "text": text,
+            "asr_model": asr_model_name,
+            "latency_ms": latency_ms,
+        }
+
     return app
 
 
@@ -349,6 +441,12 @@ def main() -> None:
     ap.add_argument("--s2-max-length", type=int, default=8192)
     ap.add_argument("--api-key", default="")
     ap.add_argument("--load-in-4bit", action="store_true")
+    ap.add_argument(
+        "--asr-model",
+        default="",
+        help="Modelo ASR opcional (ex.: Qwen/Qwen3-ASR-0.6B ou Qwen/Qwen3-ASR-1.7B, Apache 2.0). Vazio = desligado.",
+    )
+    ap.add_argument("--asr-device", default="", help="Device do ASR opcional (ex.: cuda:0 ou cpu). Vazio = mesmo do backbone.")
     args = ap.parse_args()
 
     import uvicorn

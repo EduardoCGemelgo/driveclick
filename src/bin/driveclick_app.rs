@@ -308,7 +308,8 @@ impl DriveClickApp {
                     }
                     ctx.request_repaint();
 
-                    let res = worker.transcribe_wav(&wav_path);
+                    let hints = uia::active_hint_terms();
+                    let res = worker.transcribe_wav_with_prompt(&wav_path, &hints);
                     let _ = std::fs::remove_file(&wav_path);
 
                     match res {
