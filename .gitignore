@@ -1,0 +1,17 @@
+target/
+.env
+logs/
+*.wav
+.venv-server/
+.venv/
+**/__pycache__/
+*.pyc
+runtime/llama/
+runtime/whisper/
+runtime/models/
+runtime/_hf_cache/
+runtime/_uv_cache/
+training/data/
+training/output/
+training/*.zip
+benchmark/commands_4000.jsonl

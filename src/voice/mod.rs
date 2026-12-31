@@ -1,0 +1,766 @@
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
+use reqwest::blocking::{multipart, Client};
+use serde::Deserialize;
+
+use crate::config::find_project_root;
+
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SILENCE_RMS_GATE: f32 = 0.005;
+static CHUNK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize)]
+struct WhisperJsonReply {
+    #[serde(default)]
+    text: String,
+}
+
+pub struct VoiceWorker {
+    http: Client,
+    url: String,
+    lang: String,
+    child_slot: Option<Arc<Mutex<Option<Child>>>>,
+    local_child: Option<Child>,
+    pub device: String,
+    pub model: String,
+}
+
+impl VoiceWorker {
+    /// Connects to a running `whisper-server` (local or remote API), or starts
+    /// the portable `runtime/whisper/.../whisper-server.exe` when targeting local port 11436.
+    pub fn spawn(whisper_url: &str, model_name: &str, lang: &str) -> Result<Self> {
+        Self::spawn_inner(whisper_url, model_name, lang, None)
+    }
+
+    /// Same as `spawn`, but stores the spawned child process in `external_slot` so
+    /// the GUI host can terminate `whisper-server.exe` synchronously in `Drop`.
+    pub fn spawn_with_child_slot(
+        whisper_url: &str,
+        model_name: &str,
+        lang: &str,
+        external_slot: Arc<Mutex<Option<Child>>>,
+    ) -> Result<Self> {
+        Self::spawn_inner(whisper_url, model_name, lang, Some(external_slot))
+    }
+
+    fn spawn_inner(
+        whisper_url: &str,
+        model_name: &str,
+        lang: &str,
+        external_slot: Option<Arc<Mutex<Option<Child>>>>,
+    ) -> Result<Self> {
+        let lang_norm = if lang.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            lang.trim().to_lowercase()
+        };
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("Falha ao criar cliente HTTP do Whisper")?;
+
+        let (host, port) = parse_host_port(whisper_url)?;
+        let is_local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+        let resolved_model_label = resolve_model_path(model_name)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| model_name.to_string());
+
+        if is_tcp_reachable(&host, port, Duration::from_millis(400)) {
+            return Ok(Self {
+                http,
+                url: whisper_url.to_string(),
+                lang: lang_norm,
+                child_slot: external_slot,
+                local_child: None,
+                device: if is_local { "CPP" } else { "API" }.to_string(),
+                model: resolved_model_label,
+            });
+        }
+
+        if !is_local {
+            bail!("Servidor Whisper remoto inacessível em {host}:{port}");
+        }
+
+        let server_exe = locate_whisper_server()
+            .context("whisper-server.exe não encontrado em runtime\\whisper")?;
+        let model_path = resolve_model_path(model_name)
+            .with_context(|| format!("Modelo GGML não encontrado para '{model_name}' em runtime\\models"))?;
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+
+        let mut child = Command::new(&server_exe)
+            .arg("-m")
+            .arg(&model_path)
+            .args([
+                "--host",
+                &host,
+                "--port",
+                &port.to_string(),
+                "-l",
+                &lang_norm,
+                "-t",
+                &threads.to_string(),
+                "-nt",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .with_context(|| format!("Falha ao iniciar {}", server_exe.display()))?;
+
+        let mut ready = false;
+        for _ in 0..80 {
+            thread::sleep(Duration::from_millis(250));
+            if is_tcp_reachable(&host, port, Duration::from_millis(250)) {
+                ready = true;
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                bail!("whisper-server.exe encerrou cedo ({status})");
+            }
+        }
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("whisper-server.exe não respondeu em {host}:{port} após 20s");
+        }
+
+        let model_label = model_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| model_name.to_string());
+
+        let local_child = if let Some(ref slot) = external_slot {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(child);
+                None
+            } else {
+                Some(child)
+            }
+        } else {
+            Some(child)
+        };
+
+        Ok(Self {
+            http,
+            url: whisper_url.to_string(),
+            lang: lang_norm,
+            child_slot: external_slot,
+            local_child,
+            device: "CPP".to_string(),
+            model: model_label,
+        })
+    }
+
+    pub fn transcribe_wav(&mut self, wav_path: &Path) -> Result<(String, u64)> {
+        let t0 = Instant::now();
+        let rms = wav_rms(wav_path)?;
+        if rms < SILENCE_RMS_GATE {
+            return Ok((String::new(), t0.elapsed().as_millis() as u64));
+        }
+
+        let form = multipart::Form::new()
+            .file("file", wav_path)
+            .with_context(|| format!("Falha ao ler WAV {}", wav_path.display()))?
+            .text("language", self.lang.clone())
+            .text("response_format", "json")
+            .text("temperature", "0.0");
+
+        let resp = self
+            .http
+            .post(&self.url)
+            .multipart(form)
+            .send()
+            .context("Falha ao enviar áudio para whisper-server")?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            bail!("whisper-server retornou HTTP {status}: {body}");
+        }
+
+        let body = resp.text().context("Falha ao ler resposta do whisper-server")?;
+        let text = match serde_json::from_str::<WhisperJsonReply>(&body) {
+            Ok(parsed) => clean_whisper_transcript(&parsed.text),
+            Err(_) => clean_whisper_transcript(&body),
+        };
+        Ok((text, t0.elapsed().as_millis() as u64))
+    }
+}
+
+impl Drop for VoiceWorker {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.local_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        } else if let Some(ref slot) = self.child_slot {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+    }
+}
+
+fn candidate_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = find_project_root(&exe) {
+            roots.push(root);
+        }
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots
+}
+
+fn locate_whisper_server() -> Option<PathBuf> {
+    for root in candidate_roots() {
+        let base = root.join("runtime").join("whisper");
+        for cand in [base.join("Release").join("whisper-server.exe"), base.join("whisper-server.exe")] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let p = entry.path().join("whisper-server.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let side = root.join("whisper-server.exe");
+        if side.is_file() {
+            return Some(side);
+        }
+    }
+    None
+}
+
+fn resolve_model_path(model_name: &str) -> Option<PathBuf> {
+    let trimmed = model_name.trim();
+    if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+        return Some(PathBuf::from(trimmed));
+    }
+
+    let alias_file = match trimmed.to_lowercase().as_str() {
+        "small" => Some("ggml-small-q5_1.bin"),
+        "base" => Some("ggml-base-q5_1.bin"),
+        "tiny" => Some("ggml-tiny-q5_1.bin"),
+        "medium" => Some("ggml-medium-q5_0.bin"),
+        "large-v3-turbo" => Some("ggml-large-v3-turbo-q5_0.bin"),
+        _ => None,
+    };
+
+    for root in candidate_roots() {
+        let models_dir = root.join("runtime").join("models");
+        if !models_dir.is_dir() {
+            continue;
+        }
+        if !trimmed.is_empty() {
+            let direct = models_dir.join(trimmed);
+            if direct.is_file() {
+                return Some(direct);
+            }
+        }
+        if let Some(af) = alias_file {
+            let p = models_dir.join(af);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let fallback = models_dir.join("ggml-small-q5_1.bin");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+        if let Ok(entries) = std::fs::read_dir(&models_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("ggml-") && name.ends_with(".bin") && path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_host_port(url: &str) -> Result<(String, u16)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        ("http", trimmed)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        bail!("URL do Whisper inválida: {url}");
+    }
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Ok((h.trim_matches(['[', ']']).to_string(), port));
+        }
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    Ok((authority.trim_matches(['[', ']']).to_string(), default_port))
+}
+
+fn is_tcp_reachable(host: &str, port: u16, timeout: Duration) -> bool {
+    let addr_str = format!("{host}:{port}");
+    let Ok(addrs) = addr_str.to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes normalized RMS energy [0.0..1.0] of a PCM16 WAV file for the silence gate.
+pub fn wav_rms(wav_path: &Path) -> Result<f32> {
+    let mut reader = hound::WavReader::open(wav_path)
+        .with_context(|| format!("Falha ao abrir WAV {}", wav_path.display()))?;
+    let spec = reader.spec();
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    match spec.sample_format {
+        hound::SampleFormat::Int => {
+            for s in reader.samples::<i16>() {
+                let v = s? as f64 / i16::MAX as f64;
+                sum_sq += v * v;
+                count += 1;
+            }
+        }
+        hound::SampleFormat::Float => {
+            for s in reader.samples::<f32>() {
+                let v = s? as f64;
+                sum_sq += v * v;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(0.0);
+    }
+    Ok((sum_sq / count as f64).sqrt() as f32)
+}
+
+/// Strips whisper.cpp non-speech markers (`[BLANK_AUDIO]`, `(música)`, `[...]`, etc.)
+/// and normalizes whitespace.
+pub fn clean_whisper_transcript(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    for ch in raw.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' if bracket_depth == 0 => paren_depth += 1,
+            ')' if bracket_depth == 0 && paren_depth > 0 => paren_depth -= 1,
+            _ if bracket_depth == 0 && paren_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "obrigado."
+            | "obrigado"
+            | "thank you."
+            | "thank you"
+            | "gracias."
+            | "gracias"
+            | "you"
+            | "legendas pela comunidade amara.org"
+            | "."
+            | "..."
+            | "-"
+    ) {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+pub fn default_input_device_name() -> Option<String> {
+    let host = cpal::default_host();
+    host.default_input_device()?.name().ok()
+}
+
+pub struct ActiveRecording {
+    _stream: cpal::Stream,
+    samples: Arc<Mutex<Vec<f32>>>,
+    sample_rate: u32,
+    channels: usize,
+}
+
+impl ActiveRecording {
+    pub fn start() -> Result<Self> {
+        let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 5)));
+        let (stream, sample_rate, channels) = open_input_stream(Arc::clone(&samples))?;
+        Ok(Self {
+            _stream: stream,
+            samples,
+            sample_rate,
+            channels,
+        })
+    }
+
+    pub fn stop_and_save_wav(self, path: &Path) -> Result<usize> {
+        drop(self._stream);
+        let raw = self.samples.lock().map(|v| v.clone()).unwrap_or_default();
+        let mut resampled =
+            downmix_and_resample(&raw, self.channels, self.sample_rate, TARGET_SAMPLE_RATE);
+        normalize_gain(&mut resampled);
+        write_pcm16_wav(path, &resampled, TARGET_SAMPLE_RATE)?;
+        Ok(resampled.len())
+    }
+}
+
+/// Continuously monitors the default microphone and emits completed utterances
+/// as 16 kHz mono WAV files whenever speech pauses (~750 ms) or hits 7.0 s.
+pub struct ContinuousListener {
+    stop_flag: Arc<AtomicBool>,
+    live_level_bits: Arc<AtomicU32>,
+    _worker: thread::JoinHandle<()>,
+}
+
+impl ContinuousListener {
+    pub fn start(
+        chunk_tx: mpsc::Sender<PathBuf>,
+        live_level_bits: Arc<AtomicU32>,
+    ) -> Result<Self> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let level_bg = Arc::clone(&live_level_bits);
+
+        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let handle = thread::spawn(move || {
+            let incoming: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000)));
+            let (stream, sample_rate, channels) = match open_input_stream(Arc::clone(&incoming)) {
+                Ok(v) => {
+                    let _ = init_tx.send(Ok(()));
+                    v
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let pre_roll_max = (TARGET_SAMPLE_RATE as usize * 300) / 1000;
+            let min_utterance = (TARGET_SAMPLE_RATE as usize * 450) / 1000;
+            let max_utterance = TARGET_SAMPLE_RATE as usize * 7;
+            let silence_end = Duration::from_millis(750);
+            const SPEECH_RMS_THRESHOLD: f32 = 0.008;
+
+            let mut pre_roll: Vec<f32> = Vec::with_capacity(pre_roll_max);
+            let mut utt: Vec<f32> = Vec::new();
+            let mut speaking = false;
+            let mut last_voice_at = Instant::now();
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+                let raw = {
+                    let Ok(mut guard) = incoming.lock() else {
+                        continue;
+                    };
+                    if guard.is_empty() {
+                        continue;
+                    }
+                    std::mem::take(&mut *guard)
+                };
+
+                let mono = downmix_and_resample(&raw, channels, sample_rate, TARGET_SAMPLE_RATE);
+                if mono.is_empty() {
+                    continue;
+                }
+
+                let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+                let meter = (rms * 5.0).clamp(0.0, 1.0);
+                level_bg.store(meter.to_bits(), Ordering::Relaxed);
+
+                if rms >= SPEECH_RMS_THRESHOLD {
+                    if !speaking {
+                        speaking = true;
+                        utt.clear();
+                        utt.extend_from_slice(&pre_roll);
+                    }
+                    last_voice_at = Instant::now();
+                }
+
+                if speaking {
+                    utt.extend_from_slice(&mono);
+                    let pause_done = last_voice_at.elapsed() >= silence_end;
+                    let too_long = utt.len() >= max_utterance;
+                    if pause_done || too_long {
+                        if utt.len() >= min_utterance {
+                            let mut to_save = std::mem::take(&mut utt);
+                            normalize_gain(&mut to_save);
+                            let seq = CHUNK_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let path =
+                                std::env::temp_dir().join(format!("driveclick_chunk_{seq}.wav"));
+                            if write_pcm16_wav(&path, &to_save, TARGET_SAMPLE_RATE).is_ok() {
+                                let _ = chunk_tx.send(path);
+                            }
+                        } else {
+                            utt.clear();
+                        }
+                        speaking = false;
+                        pre_roll.clear();
+                    }
+                } else {
+                    pre_roll.extend_from_slice(&mono);
+                    if pre_roll.len() > pre_roll_max {
+                        let drop_n = pre_roll.len() - pre_roll_max;
+                        pre_roll.drain(0..drop_n);
+                    }
+                }
+            }
+
+            if speaking && utt.len() >= min_utterance {
+                normalize_gain(&mut utt);
+                let seq = CHUNK_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("driveclick_chunk_{seq}.wav"));
+                if write_pcm16_wav(&path, &utt, TARGET_SAMPLE_RATE).is_ok() {
+                    let _ = chunk_tx.send(path);
+                }
+            }
+
+            level_bg.store(0.0f32.to_bits(), Ordering::Relaxed);
+            drop(stream);
+        });
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop_flag,
+                live_level_bits,
+                _worker: handle,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(e) => bail!("Listener encerrou antes de iniciar: {e}"),
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.live_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for ContinuousListener {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn open_input_stream(samples: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32, usize)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .context("Nenhum microfone padrão encontrado")?;
+    let supported = device
+        .default_input_config()
+        .context("Falha ao ler configuração do microfone")?;
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let fmt = supported.sample_format();
+    let config = supported.config();
+
+    let stream = match fmt {
+        SampleFormat::F32 => {
+            let buf = Arc::clone(&samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    if let Ok(mut out) = buf.lock() {
+                        out.extend_from_slice(data);
+                    }
+                },
+                |e| eprintln!("Erro áudio: {e}"),
+                None,
+            )?
+        }
+        SampleFormat::I16 => {
+            let buf = Arc::clone(&samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    if let Ok(mut out) = buf.lock() {
+                        out.extend(data.iter().map(|s| *s as f32 / i16::MAX as f32));
+                    }
+                },
+                |e| eprintln!("Erro áudio: {e}"),
+                None,
+            )?
+        }
+        SampleFormat::U16 => {
+            let buf = Arc::clone(&samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    if let Ok(mut out) = buf.lock() {
+                        out.extend(data.iter().map(|s| (*s as f32 - 32768.0) / 32768.0));
+                    }
+                },
+                |e| eprintln!("Erro áudio: {e}"),
+                None,
+            )?
+        }
+        other => bail!("Formato de áudio não suportado: {other:?}"),
+    };
+
+    stream.play()?;
+    Ok((stream, sample_rate, channels))
+}
+
+pub fn normalize_gain(samples: &mut [f32]) {
+    let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    if peak >= 0.015 && peak < 0.70 {
+        let gain = (0.85 / peak).min(6.0);
+        for s in samples.iter_mut() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+pub fn downmix_and_resample(
+    interleaved: &[f32],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<f32> {
+    if interleaved.is_empty() || channels == 0 || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    let frame_count = interleaved.len() / channels;
+    let mut mono = Vec::with_capacity(frame_count);
+    for f in 0..frame_count {
+        let mut sum = 0.0f32;
+        for c in 0..channels {
+            sum += interleaved[f * channels + c];
+        }
+        mono.push(sum / channels as f32);
+    }
+
+    if src_rate == dst_rate || mono.len() < 2 {
+        return mono;
+    }
+
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = src_pos.floor() as usize;
+        if idx + 1 < mono.len() {
+            let frac = (src_pos - idx as f64) as f32;
+            out.push(mono[idx] * (1.0 - frac) + mono[idx + 1] * frac);
+        } else {
+            out.push(*mono.last().unwrap_or(&0.0));
+        }
+    }
+    out
+}
+
+pub fn write_pcm16_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for s in samples {
+        let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        writer.write_sample(clamped)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_whisper_transcript, parse_host_port, wav_rms, write_pcm16_wav};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_clean_whisper_transcript() {
+        assert_eq!(clean_whisper_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_whisper_transcript("  (música)  [SILÊNCIO] "), "");
+        assert_eq!(
+            clean_whisper_transcript(" [ruído]   abra   o Brave  (tosse) "),
+            "abra o Brave"
+        );
+        assert_eq!(clean_whisper_transcript("Obrigado."), "");
+        assert_eq!(clean_whisper_transcript("Thank you."), "");
+        assert_eq!(clean_whisper_transcript("Gracias."), "");
+    }
+
+    #[test]
+    fn test_wav_rms_silence_vs_tone() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p_sil = std::env::temp_dir().join(format!("driveclick_rms_sil_{ts}.wav"));
+        let p_tone = std::env::temp_dir().join(format!("driveclick_rms_tone_{ts}.wav"));
+
+        write_pcm16_wav(&p_sil, &vec![0.0f32; 1600], 16_000).unwrap();
+        let tone: Vec<f32> = (0..1600)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        write_pcm16_wav(&p_tone, &tone, 16_000).unwrap();
+
+        assert!(wav_rms(&p_sil).unwrap() < 0.001);
+        assert!(wav_rms(&p_tone).unwrap() > 0.10);
+
+        let _ = std::fs::remove_file(&p_sil);
+        let _ = std::fs::remove_file(&p_tone);
+    }
+
+    #[test]
+    fn test_parse_host_port() {
+        assert_eq!(
+            parse_host_port("http://127.0.0.1:11436/inference").unwrap(),
+            ("127.0.0.1".to_string(), 11436)
+        );
+        assert_eq!(
+            parse_host_port("https://api.exemplo.com/inference").unwrap(),
+            ("api.exemplo.com".to_string(), 443)
+        );
+    }
+}
