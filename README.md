@@ -8,7 +8,7 @@ Agente desktop open source (**MIT**) para Windows com runtime **100% nativo** (R
 
 - **Sistema 1 rápido e tipado (`0` tokens de saída):** compatível com [server/serve_hybrid.py](server/serve_hybrid.py) (`/v1/systemone`, modelo **`Hybrid`**) **ou** TypeSafe Jev (`jev-1.16.0`).
 - **Sistema 2 no mesmo backbone:** gera texto livre, decompõe tarefas e recupera bloqueios (`/v1/chat/completions`, `enable_thinking=False` para JSON rápido) — ou usa `llama-server.exe` local em `127.0.0.1:11435`.
-- **Voz contínua nativa multilíngue:** `whisper.cpp` (`whisper-server.exe` OpenBLAS em `127.0.0.1:11436`, `ggml-small-q5_1.bin`, `DRIVECLICK_WHISPER_LANG=auto` para PT/EN/ES/ZH+).
+- **Voz contínua nativa sub-segundo (zero Python):** **`Parakeet-TDT-0.6B-v3 INT8`** via `sherpa-onnx-c-api.dll` em FFI Rust nativo (`~190 ms/comando` na CPU, `0 GB` VRAM, hotwords nativos via `modified_beam_search` + biblioteca automática `Start Menu *.lnk` + corretor fonético PT-BR/EN, cobre 25 idiomas europeus incl. PT/EN/ES/FR/DE). **Fallback automático** para `whisper.cpp` (`whisper-server.exe` OpenBLAS em `127.0.0.1:11436`, `ggml-small-q5_1.bin`) em `zh/ja/ko/ar/hi/tr/vi` ou se o modelo Parakeet não estiver presente.
 - **Harness v2 (tempo real + memória):** `DXGI Desktop Duplication` (`dirty_rects`), `SkeletonTracker` (diff incremental da árvore UIA) e **Memória Procedural** (`logs/skills_memory.jsonl`, reexecuta rotinas aprendidas em ms a custo `$0`; `driveclick-cli memory list|clear`).
 - **Cápsula flutuante minimalista:** `DriveClick.exe` (`520 × 50 px` compacta, expande sob demanda para erro/etapas/gaveta `⋯`).
 - **Contexto intermediário:** `2.048` tokens no Sistema 1 / `8.192` tokens no Sistema 2.
@@ -34,6 +34,9 @@ DRIVECLICK_MODEL=jev-1.16.0
 DRIVECLICK_WHISPER_URL=http://127.0.0.1:11436/inference
 DRIVECLICK_WHISPER_MODEL=ggml-small-q5_1.bin
 DRIVECLICK_WHISPER_LANG=auto
+# auto (prefere Parakeet INT8 local se instalado, fallback Whisper) | parakeet | whisper
+DRIVECLICK_ASR_ENGINE=auto
+DRIVECLICK_HOTWORDS_SCORE=5.0
 DRIVECLICK_LLM_URL=http://127.0.0.1:11437/v1/chat/completions
 DRIVECLICK_LLM_MODEL=qwen2.5:3b
 DRIVECLICK_LLM_API_KEY=

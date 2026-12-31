@@ -8,6 +8,7 @@ logs/
 *.pyc
 runtime/llama/
 runtime/whisper/
+runtime/sherpa/
 runtime/models/
 runtime/_hf_cache/
 runtime/_uv_cache/

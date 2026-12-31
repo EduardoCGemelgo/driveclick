@@ -15,6 +15,8 @@ use serde::Deserialize;
 
 use crate::config::find_project_root;
 
+mod sherpa;
+
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SILENCE_RMS_GATE: f32 = 0.005;
@@ -193,25 +195,32 @@ struct WhisperJsonReply {
     text: String,
 }
 
+enum VoiceBackend {
+    Sherpa(sherpa::SherpaParakeet),
+    WhisperHttp {
+        http: Client,
+        url: String,
+        lang: String,
+        child_slot: Option<Arc<Mutex<Option<Child>>>>,
+        local_child: Option<Child>,
+    },
+}
+
 pub struct VoiceWorker {
-    http: Client,
-    url: String,
-    lang: String,
-    child_slot: Option<Arc<Mutex<Option<Child>>>>,
-    local_child: Option<Child>,
+    backend: VoiceBackend,
     pub device: String,
     pub model: String,
 }
 
 impl VoiceWorker {
-    /// Connects to a running `whisper-server` (local or remote API), or starts
-    /// the portable `runtime/whisper/.../whisper-server.exe` when targeting local port 11436.
+    /// Connects to local native Parakeet INT8 (`sherpa-onnx-c-api.dll`, ~190ms CPU with hotwords),
+    /// a running `whisper-server` (local or remote API), or starts portable `whisper-server.exe`.
     pub fn spawn(whisper_url: &str, model_name: &str, lang: &str) -> Result<Self> {
         Self::spawn_inner(whisper_url, model_name, lang, None)
     }
 
-    /// Same as `spawn`, but stores the spawned child process in `external_slot` so
-    /// the GUI host can terminate `whisper-server.exe` synchronously in `Drop`.
+    /// Same as `spawn`, but stores any spawned `whisper-server.exe` child in `external_slot` so
+    /// the GUI host can terminate it synchronously in `Drop`.
     pub fn spawn_with_child_slot(
         whisper_url: &str,
         model_name: &str,
@@ -232,24 +241,78 @@ impl VoiceWorker {
         } else {
             lang.trim().to_lowercase()
         };
+        let (host, port) = parse_host_port(whisper_url)?;
+        let is_local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+
+        // Default to 4 threads (faster on hybrid P+E CPUs like i7-12700H than 8 threads).
+        let threads = std::env::var("DRIVECLICK_WHISPER_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(2, 8))
+            .unwrap_or(4);
+
+        let engine = std::env::var("DRIVECLICK_ASR_ENGINE")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_lowercase();
+        let parakeet_supports_lang = !matches!(
+            lang_norm.as_str(),
+            "zh" | "ja" | "ko" | "ar" | "hi" | "tr" | "vi"
+        );
+        if engine != "whisper" && is_local && parakeet_supports_lang {
+            if let (Some(dll_path), Some(model_dir)) =
+                (locate_sherpa_dll(), locate_parakeet_model_dir())
+            {
+                let hw_score = std::env::var("DRIVECLICK_HOTWORDS_SCORE")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(5.0);
+                let base_hw = hotword_library(&[]);
+                match sherpa::SherpaParakeet::load(
+                    &dll_path,
+                    &model_dir,
+                    threads as i32,
+                    hw_score,
+                    &base_hw,
+                ) {
+                    Ok(engine_p) => {
+                        let model_label = engine_p.model_label.clone();
+                        return Ok(Self {
+                            backend: VoiceBackend::Sherpa(engine_p),
+                            device: "ONNX".to_string(),
+                            model: model_label,
+                        });
+                    }
+                    Err(err) => {
+                        if engine == "parakeet" {
+                            return Err(err);
+                        }
+                        eprintln!("[VOICE] Parakeet indisponível ({err}); usando fallback whisper-server");
+                    }
+                }
+            } else if engine == "parakeet" {
+                bail!("DRIVECLICK_ASR_ENGINE=parakeet, mas runtime\\sherpa\\sherpa-onnx-c-api.dll ou runtime\\models\\parakeet-tdt-0.6b-v3-int8 não foram encontrados");
+            }
+        }
+
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .context("Falha ao criar cliente HTTP do Whisper")?;
 
-        let (host, port) = parse_host_port(whisper_url)?;
-        let is_local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
         let resolved_model_label = resolve_model_path(model_name)
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| model_name.to_string());
 
         if is_tcp_reachable(&host, port, Duration::from_millis(400)) {
             return Ok(Self {
-                http,
-                url: whisper_url.to_string(),
-                lang: lang_norm,
-                child_slot: external_slot,
-                local_child: None,
+                backend: VoiceBackend::WhisperHttp {
+                    http,
+                    url: whisper_url.to_string(),
+                    lang: lang_norm,
+                    child_slot: external_slot,
+                    local_child: None,
+                },
                 device: if is_local { "CPP" } else { "API" }.to_string(),
                 model: resolved_model_label,
             });
@@ -263,13 +326,6 @@ impl VoiceWorker {
             .context("whisper-server.exe não encontrado em runtime\\whisper")?;
         let model_path = resolve_model_path(model_name)
             .with_context(|| format!("Modelo GGML não encontrado para '{model_name}' em runtime\\models"))?;
-
-        // Default to 4 threads (faster on hybrid P+E CPUs like i7-12700H than 8 threads).
-        let threads = std::env::var("DRIVECLICK_WHISPER_THREADS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(2, 8))
-            .unwrap_or(4);
 
         let mut child = Command::new(&server_exe)
             .arg("-m")
@@ -326,11 +382,13 @@ impl VoiceWorker {
         };
 
         Ok(Self {
-            http,
-            url: whisper_url.to_string(),
-            lang: lang_norm,
-            child_slot: external_slot,
-            local_child,
+            backend: VoiceBackend::WhisperHttp {
+                http,
+                url: whisper_url.to_string(),
+                lang: lang_norm,
+                child_slot: external_slot,
+                local_child,
+            },
             device: "CPP".to_string(),
             model: model_label,
         })
@@ -351,52 +409,68 @@ impl VoiceWorker {
             return Ok((String::new(), t0.elapsed().as_millis() as u64));
         }
 
-        let prompt = build_whisper_hotwords_prompt(extra_terms);
-        let form = multipart::Form::new()
-            .file("file", wav_path)
-            .with_context(|| format!("Falha ao ler WAV {}", wav_path.display()))?
-            .text("language", self.lang.clone())
-            .text("prompt", prompt)
-            .text("response_format", "json")
-            .text("temperature", "0.0");
+        match &self.backend {
+            VoiceBackend::Sherpa(engine) => {
+                let hw_terms = hotword_library(extra_terms);
+                let raw = engine.transcribe_wav(wav_path, &hw_terms)?;
+                Ok((clean_whisper_transcript(&raw), t0.elapsed().as_millis() as u64))
+            }
+            VoiceBackend::WhisperHttp { http, url, lang, .. } => {
+                let prompt = build_whisper_hotwords_prompt(extra_terms);
+                let form = multipart::Form::new()
+                    .file("file", wav_path)
+                    .with_context(|| format!("Falha ao ler WAV {}", wav_path.display()))?
+                    .text("language", lang.clone())
+                    .text("prompt", prompt)
+                    .text("response_format", "json")
+                    .text("temperature", "0.0");
 
-        let mut req = self.http.post(&self.url).multipart(form);
-        if let Ok(api_key) = std::env::var("DRIVECLICK_WHISPER_API_KEY") {
-            let trimmed = api_key.trim();
-            if !trimmed.is_empty() {
-                req = req.bearer_auth(trimmed);
+                let mut req = http.post(url).multipart(form);
+                if let Ok(api_key) = std::env::var("DRIVECLICK_WHISPER_API_KEY") {
+                    let trimmed = api_key.trim();
+                    if !trimmed.is_empty() {
+                        req = req.bearer_auth(trimmed);
+                    }
+                }
+
+                let resp = req
+                    .send()
+                    .context("Falha ao enviar áudio para whisper-server")?;
+
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().unwrap_or_default();
+                    bail!("whisper-server retornou HTTP {status}: {body}");
+                }
+
+                let body = resp.text().context("Falha ao ler resposta do whisper-server")?;
+                let text = match serde_json::from_str::<WhisperJsonReply>(&body) {
+                    Ok(parsed) => clean_whisper_transcript(&parsed.text),
+                    Err(_) => clean_whisper_transcript(&body),
+                };
+                Ok((text, t0.elapsed().as_millis() as u64))
             }
         }
-
-        let resp = req
-            .send()
-            .context("Falha ao enviar áudio para whisper-server")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
-            bail!("whisper-server retornou HTTP {status}: {body}");
-        }
-
-        let body = resp.text().context("Falha ao ler resposta do whisper-server")?;
-        let text = match serde_json::from_str::<WhisperJsonReply>(&body) {
-            Ok(parsed) => clean_whisper_transcript(&parsed.text),
-            Err(_) => clean_whisper_transcript(&body),
-        };
-        Ok((text, t0.elapsed().as_millis() as u64))
     }
 }
 
 impl Drop for VoiceWorker {
     fn drop(&mut self) {
-        if let Some(mut c) = self.local_child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        } else if let Some(ref slot) = self.child_slot {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(mut c) = guard.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+        if let VoiceBackend::WhisperHttp {
+            child_slot,
+            local_child,
+            ..
+        } = &mut self.backend
+        {
+            if let Some(mut c) = local_child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            } else if let Some(ref slot) = child_slot {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
                 }
             }
         }
@@ -417,6 +491,38 @@ fn candidate_roots() -> Vec<PathBuf> {
         roots.push(cwd);
     }
     roots
+}
+
+fn locate_sherpa_dll() -> Option<PathBuf> {
+    for root in candidate_roots() {
+        let cand = root.join("runtime").join("sherpa").join("sherpa-onnx-c-api.dll");
+        if cand.is_file() {
+            return Some(cand);
+        }
+        let side = root.join("sherpa-onnx-c-api.dll");
+        if side.is_file() {
+            return Some(side);
+        }
+    }
+    None
+}
+
+fn locate_parakeet_model_dir() -> Option<PathBuf> {
+    for root in candidate_roots() {
+        let dir = root
+            .join("runtime")
+            .join("models")
+            .join("parakeet-tdt-0.6b-v3-int8");
+        if dir.join("encoder.int8.onnx").is_file()
+            && dir.join("decoder.int8.onnx").is_file()
+            && dir.join("joiner.int8.onnx").is_file()
+            && dir.join("tokens.txt").is_file()
+            && dir.join("bpe.vocab").is_file()
+        {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 fn locate_whisper_server() -> Option<PathBuf> {
@@ -986,5 +1092,45 @@ mod tests {
             lib.iter().filter(|t| t.eq_ignore_ascii_case("brave")).count(),
             1
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_sherpa_parakeet_end_to_end() {
+        let bench_dir = std::path::Path::new(
+            r"C:\Users\Moned\.gemini\antigravity\brain\3de0acf3-223d-4beb-b8cd-95c59fc321d8\scratch\asr_bench",
+        );
+        let mut worker =
+            super::VoiceWorker::spawn("http://127.0.0.1:11436/inference", "parakeet", "auto")
+                .expect("spawn VoiceWorker with Parakeet");
+        assert_eq!(worker.device, "ONNX");
+
+        let cases = [
+            ("01_brave.wav", "Brave"),
+            ("02_antigravity.wav", ""),
+            ("03_wiki.wav", "Wikipedia"),
+            ("04_vscode.wav", "VS Code"),
+            ("05_github.wav", "GitHub"),
+            ("06_en_mix.wav", "DriveClick"),
+        ];
+        // Warmup
+        let _ = worker.transcribe_wav_with_prompt(&bench_dir.join("01_brave.wav"), &[]);
+        let mut total_ms = 0u64;
+        for (fn_name, expect) in cases {
+            let (txt, ms) = worker
+                .transcribe_wav_with_prompt(&bench_dir.join(fn_name), &["Brave".to_string(), "Antigravity".to_string()])
+                .expect("transcribe");
+            total_ms += ms;
+            println!("  {fn_name} | {ms:3}ms | {txt:?}");
+            if !expect.is_empty() {
+                assert!(
+                    txt.to_lowercase().contains(&expect.to_lowercase()),
+                    "{fn_name}: expected {expect:?} in {txt:?}"
+                );
+            }
+        }
+        let avg_ms = total_ms / cases.len() as u64;
+        println!("AVG_RUST_PARAKEET={avg_ms}ms");
+        assert!(avg_ms < 400, "avg_ms too slow: {avg_ms}");
     }
 }
