@@ -195,31 +195,51 @@ def _build_app(args: argparse.Namespace) -> Any:
     asr_model_name = (args.asr_model or "").strip()
     asr_backend: str | None = None
     asr_engine: Any = None
+    asr_processor: Any = None
+    asr_target_device: str = str(input_device)
     if asr_model_name:
         asr_device = (args.asr_device or "").strip() or str(input_device)
+        asr_target_device = asr_device
         asr_dtype = torch.bfloat16 if (torch.cuda.is_available() and "cuda" in asr_device) else torch.float32
-        print(f"[SERVER] Carregando ASR opcional: {asr_model_name} (device={asr_device})")
-        try:
-            from qwen_asr import Qwen3ASRModel  # type: ignore[import-not-found]
+        local_asr = Path(asr_model_name).is_dir()
+        print(f"[SERVER] Carregando ASR opcional: {asr_model_name} (device={asr_device}, local={local_asr})")
+        if "qwen3-asr" in asr_model_name.lower() or "qwen3_asr" in asr_model_name.lower():
+            try:
+                from transformers import Qwen3ASRForConditionalGeneration, Qwen3ASRProcessor
 
-            asr_engine = Qwen3ASRModel.from_pretrained(
-                asr_model_name,
-                dtype=asr_dtype,
-                device_map=asr_device,
-            )
-            asr_backend = "qwen_asr"
-        except Exception as exc:
-            print(f"[SERVER] qwen_asr indisponível ({exc}); usando fallback transformers.pipeline")
-            from transformers import pipeline as hf_pipeline
+                asr_processor = Qwen3ASRProcessor.from_pretrained(asr_model_name, local_files_only=local_asr)
+                asr_engine = Qwen3ASRForConditionalGeneration.from_pretrained(
+                    asr_model_name,
+                    dtype=asr_dtype,
+                    device_map=asr_device,
+                    local_files_only=local_asr,
+                )
+                asr_engine.eval()
+                asr_backend = "transformers_qwen3_asr"
+            except Exception as exc:
+                print(f"[SERVER] transformers Qwen3ASR indisponível ({exc}); tentando qwen_asr / pipeline")
+        if asr_engine is None:
+            try:
+                from qwen_asr import Qwen3ASRModel  # type: ignore[import-not-found]
 
-            pipe_device = 0 if (torch.cuda.is_available() and "cuda" in asr_device) else -1
-            asr_engine = hf_pipeline(
-                "automatic-speech-recognition",
-                model=asr_model_name,
-                dtype=asr_dtype,
-                device=pipe_device,
-            )
-            asr_backend = "transformers_pipeline"
+                asr_engine = Qwen3ASRModel.from_pretrained(
+                    asr_model_name,
+                    dtype=asr_dtype,
+                    device_map=asr_device,
+                )
+                asr_backend = "qwen_asr"
+            except Exception as exc:
+                print(f"[SERVER] qwen_asr indisponível ({exc}); usando fallback transformers.pipeline")
+                from transformers import pipeline as hf_pipeline
+
+                pipe_device = 0 if (torch.cuda.is_available() and "cuda" in asr_device) else -1
+                asr_engine = hf_pipeline(
+                    "automatic-speech-recognition",
+                    model=asr_model_name,
+                    dtype=asr_dtype,
+                    device=pipe_device,
+                )
+                asr_backend = "transformers_pipeline"
         print(f"[SERVER] ASR pronto (backend={asr_backend})")
 
     def check_auth(authorization: str | None) -> None:
@@ -393,7 +413,46 @@ def _build_app(args: argparse.Namespace) -> Any:
                 tmp.write(raw_bytes)
                 tmp_path = tmp.name
 
-            if asr_backend == "qwen_asr":
+            if asr_backend == "transformers_qwen3_asr" and asr_processor is not None:
+                import wave
+                import numpy as np
+
+                with wave.open(tmp_path, "rb") as wf:
+                    ch = wf.getnchannels()
+                    sr = wf.getframerate()
+                    sw = wf.getsampwidth()
+                    frames = wf.readframes(wf.getnframes())
+                if sw != 2:
+                    raise HTTPException(status_code=400, detail="WAV deve ser PCM16 (16-bit).")
+                audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                if ch > 1:
+                    audio_np = audio_np.reshape(-1, ch).mean(axis=1)
+                msgs: list[dict[str, Any]] = []
+                if prompt_raw:
+                    msgs.append({"role": "system", "content": prompt_raw})
+                msgs.append({"role": "user", "content": [{"type": "audio"}]})
+                chat_prompt = asr_processor.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=True
+                )
+                enc_asr = asr_processor(
+                    text=[chat_prompt],
+                    audio=[audio_np],
+                    sampling_rate=sr,
+                    return_tensors="pt",
+                    padding=True,
+                )
+                enc_asr = {
+                    k: (v.to(asr_target_device) if hasattr(v, "to") else v)
+                    for k, v in enc_asr.items()
+                }
+                with torch.no_grad():
+                    gen_out = asr_engine.generate(**enc_asr, max_new_tokens=160, do_sample=False)
+                gen_slice = gen_out[0][enc_asr["input_ids"].shape[1] :]
+                raw_text = asr_processor.decode(gen_slice, skip_special_tokens=True).strip()
+                if "<asr_text>" in raw_text:
+                    raw_text = raw_text.split("<asr_text>", 1)[1].strip()
+                text = raw_text
+            elif asr_backend == "qwen_asr":
                 kwargs: dict[str, Any] = {"audio": tmp_path, "language": lang_arg}
                 if prompt_raw:
                     kwargs["context"] = prompt_raw
