@@ -245,7 +245,7 @@ struct SherpaResultJson {
     text: String,
 }
 
-pub struct SherpaParakeet {
+pub struct SherpaEngine {
     dll: HMODULE,
     recognizer: *const c_void,
     fn_destroy_recognizer: FnDestroyRecognizer,
@@ -256,14 +256,15 @@ pub struct SherpaParakeet {
     fn_decode_stream: FnDecodeStream,
     fn_get_result_json: FnGetResultJson,
     fn_destroy_result_json: FnDestroyResultJson,
-    _hotwords_file: PathBuf,
+    supports_hotwords: bool,
+    _hotwords_file: Option<PathBuf>,
     pub model_label: String,
 }
 
 // sherpa-onnx OfflineRecognizer is safe to move across threads when guarded by &mut self.
-unsafe impl Send for SherpaParakeet {}
+unsafe impl Send for SherpaEngine {}
 
-impl Drop for SherpaParakeet {
+impl Drop for SherpaEngine {
     fn drop(&mut self) {
         unsafe {
             if !self.recognizer.is_null() {
@@ -337,25 +338,14 @@ fn write_base_hotwords_file(base_hotwords: &[String]) -> Result<PathBuf> {
     Ok(path)
 }
 
-impl SherpaParakeet {
-    pub fn load(
+impl SherpaEngine {
+    fn init_with_config(
         dll_path: &Path,
-        model_dir: &Path,
-        threads: i32,
-        hotwords_score: f32,
-        base_hotwords: &[String],
+        model_label: String,
+        supports_hotwords: bool,
+        hotwords_file: Option<PathBuf>,
+        build_cfg: impl FnOnce() -> Result<OfflineRecognizerConfig>,
     ) -> Result<Self> {
-        let encoder = model_dir.join("encoder.int8.onnx");
-        let decoder = model_dir.join("decoder.int8.onnx");
-        let joiner = model_dir.join("joiner.int8.onnx");
-        let tokens = model_dir.join("tokens.txt");
-        let bpe_vocab = model_dir.join("bpe.vocab");
-        for req in [&encoder, &decoder, &joiner, &tokens, &bpe_vocab] {
-            if !req.is_file() {
-                bail!("Arquivo Parakeet ausente: {}", req.display());
-            }
-        }
-
         let wide_dll: Vec<u16> = dll_path
             .as_os_str()
             .encode_wide()
@@ -390,18 +380,72 @@ impl SherpaParakeet {
             let fn_destroy_result_json: FnDestroyResultJson =
                 unsafe { load_sym(dll, "SherpaOnnxDestroyOfflineStreamResultJson")? };
 
-            let hw_file = write_base_hotwords_file(base_hotwords)?;
-            let c_enc = c_path(&encoder)?;
-            let c_dec = c_path(&decoder)?;
-            let c_join = c_path(&joiner)?;
-            let c_tok = c_path(&tokens)?;
-            let c_bpe = c_path(&bpe_vocab)?;
-            let c_hw_file = c_path(&hw_file)?;
-            let c_provider = CString::new("cpu")?;
-            let c_model_type = CString::new("nemo_transducer")?;
-            let c_modeling_unit = CString::new("bpe")?;
-            let c_decoding = CString::new("modified_beam_search")?;
+            let cfg = build_cfg()?;
+            let recognizer = unsafe { fn_create_recognizer(&cfg) };
+            if recognizer.is_null() {
+                bail!("SherpaOnnxCreateOfflineRecognizer retornou NULL para {model_label}");
+            }
 
+            Ok(Self {
+                dll,
+                recognizer,
+                fn_destroy_recognizer,
+                fn_create_stream,
+                fn_create_stream_with_hotwords,
+                fn_destroy_stream,
+                fn_accept_waveform,
+                fn_decode_stream,
+                fn_get_result_json,
+                fn_destroy_result_json,
+                supports_hotwords,
+                _hotwords_file: hotwords_file,
+                model_label,
+            })
+        })();
+
+        if init_res.is_err() {
+            unsafe {
+                let _ = FreeLibrary(dll);
+            }
+        }
+        init_res
+    }
+
+    pub fn load_parakeet(
+        dll_path: &Path,
+        model_dir: &Path,
+        threads: i32,
+        hotwords_score: f32,
+        base_hotwords: &[String],
+    ) -> Result<Self> {
+        let encoder = model_dir.join("encoder.int8.onnx");
+        let decoder = model_dir.join("decoder.int8.onnx");
+        let joiner = model_dir.join("joiner.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+        let bpe_vocab = model_dir.join("bpe.vocab");
+        for req in [&encoder, &decoder, &joiner, &tokens, &bpe_vocab] {
+            if !req.is_file() {
+                bail!("Arquivo Parakeet ausente: {}", req.display());
+            }
+        }
+
+        let hw_file = write_base_hotwords_file(base_hotwords)?;
+        let c_enc = c_path(&encoder)?;
+        let c_dec = c_path(&decoder)?;
+        let c_join = c_path(&joiner)?;
+        let c_tok = c_path(&tokens)?;
+        let c_bpe = c_path(&bpe_vocab)?;
+        let c_hw_file = c_path(&hw_file)?;
+        let c_provider = CString::new("cpu")?;
+        let c_model_type = CString::new("nemo_transducer")?;
+        let c_modeling_unit = CString::new("bpe")?;
+        let c_decoding = CString::new("modified_beam_search")?;
+        let label = model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "parakeet-tdt-0.6b-v3-int8".to_string());
+
+        Self::init_with_config(dll_path, label, true, Some(hw_file), || {
             let mut cfg: OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
             cfg.feat_config.sample_rate = 16_000;
             cfg.feat_config.feature_dim = 80;
@@ -419,39 +463,78 @@ impl SherpaParakeet {
             cfg.max_active_paths = 4;
             cfg.hotwords_file = c_hw_file.as_ptr();
             cfg.hotwords_score = hotwords_score;
+            Ok(cfg)
+        })
+    }
 
-            let recognizer = unsafe { fn_create_recognizer(&cfg) };
-            if recognizer.is_null() {
-                bail!("SherpaOnnxCreateOfflineRecognizer retornou NULL");
-            }
-
-            let model_label = model_dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "parakeet-tdt-0.6b-v3-int8".to_string());
-
-            Ok(Self {
-                dll,
-                recognizer,
-                fn_destroy_recognizer,
-                fn_create_stream,
-                fn_create_stream_with_hotwords,
-                fn_destroy_stream,
-                fn_accept_waveform,
-                fn_decode_stream,
-                fn_get_result_json,
-                fn_destroy_result_json,
-                _hotwords_file: hw_file,
-                model_label,
-            })
-        })();
-
-        if init_res.is_err() {
-            unsafe {
-                let _ = FreeLibrary(dll);
+    pub fn load_sense_voice(
+        dll_path: &Path,
+        model_dir: &Path,
+        threads: i32,
+        lang: &str,
+    ) -> Result<Self> {
+        let model = model_dir.join("model.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+        for req in [&model, &tokens] {
+            if !req.is_file() {
+                bail!("Arquivo SenseVoice ausente: {}", req.display());
             }
         }
-        init_res
+        let c_model = c_path(&model)?;
+        let c_tok = c_path(&tokens)?;
+        let c_lang = CString::new(if lang.trim().is_empty() { "auto" } else { lang.trim() })?;
+        let c_provider = CString::new("cpu")?;
+        let c_decoding = CString::new("greedy_search")?;
+        let label = model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "sense-voice-int8".to_string());
+
+        Self::init_with_config(dll_path, label, false, None, || {
+            let mut cfg: OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
+            cfg.feat_config.sample_rate = 16_000;
+            cfg.feat_config.feature_dim = 80;
+            cfg.model_config.sense_voice.model = c_model.as_ptr();
+            cfg.model_config.sense_voice.language = c_lang.as_ptr();
+            cfg.model_config.sense_voice.use_itn = 1;
+            cfg.model_config.tokens = c_tok.as_ptr();
+            cfg.model_config.num_threads = threads.clamp(2, 8);
+            cfg.model_config.debug = 0;
+            cfg.model_config.provider = c_provider.as_ptr();
+            cfg.decoding_method = c_decoding.as_ptr();
+            Ok(cfg)
+        })
+    }
+
+    pub fn load_omnilingual(dll_path: &Path, model_dir: &Path, threads: i32) -> Result<Self> {
+        let model = model_dir.join("model.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+        for req in [&model, &tokens] {
+            if !req.is_file() {
+                bail!("Arquivo Omnilingual ausente: {}", req.display());
+            }
+        }
+        let c_model = c_path(&model)?;
+        let c_tok = c_path(&tokens)?;
+        let c_provider = CString::new("cpu")?;
+        let c_decoding = CString::new("greedy_search")?;
+        let label = model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "omnilingual-300m-ctc-int8".to_string());
+
+        Self::init_with_config(dll_path, label, false, None, || {
+            let mut cfg: OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
+            cfg.feat_config.sample_rate = 16_000;
+            cfg.feat_config.feature_dim = 80;
+            cfg.model_config.omnilingual.model = c_model.as_ptr();
+            cfg.model_config.tokens = c_tok.as_ptr();
+            cfg.model_config.num_threads = threads.clamp(2, 8);
+            cfg.model_config.debug = 0;
+            cfg.model_config.provider = c_provider.as_ptr();
+            cfg.decoding_method = c_decoding.as_ptr();
+            Ok(cfg)
+        })
     }
 
     pub fn transcribe_wav(&self, wav_path: &Path, hotwords: &[String]) -> Result<String> {
@@ -493,16 +576,19 @@ impl SherpaParakeet {
             raw_samples
         };
 
-        let hw_joined = sanitize_parakeet_hotwords(hotwords, 60);
-
-        let stream = if !hw_joined.is_empty() {
-            if let Some(create_hw) = self.fn_create_stream_with_hotwords {
-                let c_hw = CString::new(hw_joined.join("\n"))?;
-                let st = unsafe { create_hw(self.recognizer, c_hw.as_ptr()) };
-                if st.is_null() {
-                    unsafe { (self.fn_create_stream)(self.recognizer) }
+        let stream = if self.supports_hotwords {
+            let hw_joined = sanitize_parakeet_hotwords(hotwords, 60);
+            if !hw_joined.is_empty() {
+                if let Some(create_hw) = self.fn_create_stream_with_hotwords {
+                    let c_hw = CString::new(hw_joined.join("\n"))?;
+                    let st = unsafe { create_hw(self.recognizer, c_hw.as_ptr()) };
+                    if st.is_null() {
+                        unsafe { (self.fn_create_stream)(self.recognizer) }
+                    } else {
+                        st
+                    }
                 } else {
-                    st
+                    unsafe { (self.fn_create_stream)(self.recognizer) }
                 }
             } else {
                 unsafe { (self.fn_create_stream)(self.recognizer) }

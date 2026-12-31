@@ -196,7 +196,7 @@ struct WhisperJsonReply {
 }
 
 enum VoiceBackend {
-    Sherpa(sherpa::SherpaParakeet),
+    Sherpa(sherpa::SherpaEngine),
     WhisperHttp {
         http: Client,
         url: String,
@@ -255,43 +255,84 @@ impl VoiceWorker {
             .unwrap_or_else(|_| "auto".to_string())
             .trim()
             .to_lowercase();
-        let parakeet_supports_lang = !matches!(
-            lang_norm.as_str(),
-            "zh" | "ja" | "ko" | "ar" | "hi" | "tr" | "vi"
-        );
-        if engine != "whisper" && is_local && parakeet_supports_lang {
-            if let (Some(dll_path), Some(model_dir)) =
-                (locate_sherpa_dll(), locate_parakeet_model_dir())
-            {
-                let hw_score = std::env::var("DRIVECLICK_HOTWORDS_SCORE")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(5.0);
-                let base_hw = hotword_library(&[]);
-                match sherpa::SherpaParakeet::load(
-                    &dll_path,
-                    &model_dir,
-                    threads as i32,
-                    hw_score,
-                    &base_hw,
-                ) {
-                    Ok(engine_p) => {
-                        let model_label = engine_p.model_label.clone();
+        if engine != "whisper" && is_local {
+            if let Some(dll_path) = locate_sherpa_dll() {
+                let is_cjk = matches!(lang_norm.as_str(), "zh" | "ja" | "ko" | "yue");
+                let is_omni = matches!(
+                    lang_norm.as_str(),
+                    "ar" | "hi" | "tr" | "vi" | "th" | "id" | "fa" | "ur" | "he" | "sw" | "bn" | "ta"
+                );
+                let target_family = match engine.as_str() {
+                    "sensevoice" | "sense_voice" => "sensevoice",
+                    "omnilingual" | "omni" => "omnilingual",
+                    "parakeet" => "parakeet",
+                    _ if is_cjk => "sensevoice",
+                    _ if is_omni => "omnilingual",
+                    _ => "parakeet",
+                };
+
+                let load_res: Option<Result<sherpa::SherpaEngine>> = match target_family {
+                    "sensevoice" => locate_sense_voice_model_dir().map(|dir| {
+                        sherpa::SherpaEngine::load_sense_voice(
+                            &dll_path,
+                            &dir,
+                            threads as i32,
+                            &lang_norm,
+                        )
+                    }),
+                    "omnilingual" => locate_omnilingual_model_dir().map(|dir| {
+                        sherpa::SherpaEngine::load_omnilingual(&dll_path, &dir, threads as i32)
+                    }),
+                    _ => locate_parakeet_model_dir().map(|dir| {
+                        let hw_score = std::env::var("DRIVECLICK_HOTWORDS_SCORE")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(5.0);
+                        let base_hw = hotword_library(&[]);
+                        sherpa::SherpaEngine::load_parakeet(
+                            &dll_path,
+                            &dir,
+                            threads as i32,
+                            hw_score,
+                            &base_hw,
+                        )
+                    }),
+                };
+
+                match load_res {
+                    Some(Ok(eng)) => {
+                        let model_label = eng.model_label.clone();
                         return Ok(Self {
-                            backend: VoiceBackend::Sherpa(engine_p),
+                            backend: VoiceBackend::Sherpa(eng),
                             device: "ONNX".to_string(),
                             model: model_label,
                         });
                     }
-                    Err(err) => {
-                        if engine == "parakeet" {
+                    Some(Err(err)) => {
+                        if matches!(
+                            engine.as_str(),
+                            "parakeet" | "sensevoice" | "sense_voice" | "omnilingual" | "omni"
+                        ) {
                             return Err(err);
                         }
-                        eprintln!("[VOICE] Parakeet indisponível ({err}); usando fallback whisper-server");
+                        eprintln!(
+                            "[VOICE] ONNX {target_family} indisponível ({err}); usando fallback whisper-server"
+                        );
+                    }
+                    None => {
+                        if matches!(
+                            engine.as_str(),
+                            "parakeet" | "sensevoice" | "sense_voice" | "omnilingual" | "omni"
+                        ) {
+                            bail!("DRIVECLICK_ASR_ENGINE={engine}, mas o modelo {target_family} não foi encontrado em runtime\\models");
+                        }
                     }
                 }
-            } else if engine == "parakeet" {
-                bail!("DRIVECLICK_ASR_ENGINE=parakeet, mas runtime\\sherpa\\sherpa-onnx-c-api.dll ou runtime\\models\\parakeet-tdt-0.6b-v3-int8 não foram encontrados");
+            } else if matches!(
+                engine.as_str(),
+                "parakeet" | "sensevoice" | "sense_voice" | "omnilingual" | "omni"
+            ) {
+                bail!("DRIVECLICK_ASR_ENGINE={engine}, mas runtime\\sherpa\\sherpa-onnx-c-api.dll não foi encontrada");
             }
         }
 
@@ -519,6 +560,29 @@ fn locate_parakeet_model_dir() -> Option<PathBuf> {
             && dir.join("tokens.txt").is_file()
             && dir.join("bpe.vocab").is_file()
         {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn locate_sense_voice_model_dir() -> Option<PathBuf> {
+    for root in candidate_roots() {
+        let dir = root.join("runtime").join("models").join("sense-voice-int8");
+        if dir.join("model.int8.onnx").is_file() && dir.join("tokens.txt").is_file() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn locate_omnilingual_model_dir() -> Option<PathBuf> {
+    for root in candidate_roots() {
+        let dir = root
+            .join("runtime")
+            .join("models")
+            .join("omnilingual-300m-ctc-int8");
+        if dir.join("model.int8.onnx").is_file() && dir.join("tokens.txt").is_file() {
             return Some(dir);
         }
     }
@@ -1132,5 +1196,70 @@ mod tests {
         let avg_ms = total_ms / cases.len() as u64;
         println!("AVG_RUST_PARAKEET={avg_ms}ms");
         assert!(avg_ms < 400, "avg_ms too slow: {avg_ms}");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_sherpa_multilingual_all_three_engines() {
+        let wav_dir = std::path::Path::new(
+            r"C:\Users\Moned\.gemini\antigravity\brain\3de0acf3-223d-4beb-b8cd-95c59fc321d8\scratch\asr_100\wavs",
+        );
+        // 1) Parakeet (auto / pt)
+        let mut w_eu =
+            super::VoiceWorker::spawn("http://127.0.0.1:11436/inference", "parakeet", "auto")
+                .expect("spawn Parakeet");
+        assert_eq!(w_eu.device, "ONNX");
+        assert_eq!(w_eu.model, "parakeet-tdt-0.6b-v3-int8");
+        let _ = w_eu.transcribe_wav_with_prompt(&wav_dir.join("pt_01.wav"), &[]);
+        let (pt_txt, pt_ms) = w_eu
+            .transcribe_wav_with_prompt(&wav_dir.join("pt_01.wav"), &[])
+            .expect("pt");
+        println!("PARAKEET pt_01 | {pt_ms}ms | {pt_txt:?}");
+        assert!(pt_txt.to_lowercase().contains("brave"));
+        assert!(pt_ms < 400);
+        drop(w_eu);
+
+        // 2) SenseVoice (zh + ja)
+        let mut w_zh =
+            super::VoiceWorker::spawn("http://127.0.0.1:11436/inference", "sensevoice", "zh")
+                .expect("spawn SenseVoice zh");
+        assert_eq!(w_zh.device, "ONNX");
+        assert_eq!(w_zh.model, "sense-voice-int8");
+        let _ = w_zh.transcribe_wav_with_prompt(&wav_dir.join("zh_01.wav"), &[]);
+        let (zh_txt, zh_ms) = w_zh
+            .transcribe_wav_with_prompt(&wav_dir.join("zh_01.wav"), &[])
+            .expect("zh");
+        println!("SENSEVOICE zh_01 | {zh_ms}ms | {zh_txt:?}");
+        assert!(zh_txt.to_lowercase().contains("brave"));
+        assert!(zh_ms < 250);
+        drop(w_zh);
+
+        let mut w_ja =
+            super::VoiceWorker::spawn("http://127.0.0.1:11436/inference", "sensevoice", "ja")
+                .expect("spawn SenseVoice ja");
+        assert_eq!(w_ja.device, "ONNX");
+        assert_eq!(w_ja.model, "sense-voice-int8");
+        let _ = w_ja.transcribe_wav_with_prompt(&wav_dir.join("ja_07.wav"), &[]);
+        let (ja_txt, ja_ms) = w_ja
+            .transcribe_wav_with_prompt(&wav_dir.join("ja_07.wav"), &[])
+            .expect("ja");
+        println!("SENSEVOICE ja_07 | {ja_ms}ms | {ja_txt:?}");
+        assert!(!ja_txt.is_empty());
+        assert!(ja_ms < 250);
+        drop(w_ja);
+
+        // 3) Omnilingual CTC (ar)
+        let mut w_ar =
+            super::VoiceWorker::spawn("http://127.0.0.1:11436/inference", "omnilingual", "ar")
+                .expect("spawn Omnilingual ar");
+        assert_eq!(w_ar.device, "ONNX");
+        assert_eq!(w_ar.model, "omnilingual-300m-ctc-int8");
+        let _ = w_ar.transcribe_wav_with_prompt(&wav_dir.join("ar_07.wav"), &[]);
+        let (ar_txt, ar_ms) = w_ar
+            .transcribe_wav_with_prompt(&wav_dir.join("ar_07.wav"), &[])
+            .expect("ar");
+        println!("OMNILINGUAL ar_07 | {ar_ms}ms | {ar_txt:?}");
+        assert!(!ar_txt.is_empty());
+        assert!(ar_ms < 600);
     }
 }

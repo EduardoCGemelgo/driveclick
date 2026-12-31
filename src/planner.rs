@@ -219,9 +219,11 @@ pub fn normalize_goal_with_apps(goal: &str, taskbar_names: &[String]) -> String 
         ("anti-gravity", "Antigravity"),
         ("entigravity", "Antigravity"),
         ("entigravat", "Antigravity"),
+        ("antigravite", "Antigravity"),
         ("equipédia", "Wikipedia"),
         ("equipedia", "Wikipedia"),
         ("vsco de", "VS Code"),
+        ("versus code", "VS Code"),
         ("gúgol", "Google"),
         ("gugol", "Google"),
     ];
@@ -670,6 +672,14 @@ mod tests {
         assert_eq!(
             normalize_goal_with_apps("aumente o brilho da tela", &apps),
             "aumente o brilho da tela"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("Abra o antigravite na barra de tarefas", &apps),
+            "Abra o Antigravity na barra de tarefas"
+        );
+        assert_eq!(
+            normalize_goal_with_apps("Click versus code and save the file", &apps),
+            "Click VS Code and save the file"
         );
     }
 }
